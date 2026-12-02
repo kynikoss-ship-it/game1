@@ -1558,7 +1558,27 @@ function loadSave(){
   }
 }
 
+/* 저장 작업 묶어 처리 (몬스터 처치처럼 자주 일어나는 이벤트용)
+   - 기존에는 처치할 때마다 세이브 전체를 JSON으로 직렬화해 localStorage에 쓰고 업적 전체를 검사했다.
+     치명타 폭발·시한폭탄이 연쇄되면 한 프레임에 수십 번 실행되어 프레임 저하의 원인이 됐다.
+   - 이제 처치 시에는 "저장 필요/업적 확인 필요" 표시만 남기고, 실제 작업은 일정 간격(SAVE_FLUSH_INTERVAL_MS)과
+     중요 시점(스테이지 클리어, 게임오버, 페이지 이탈)에 한 번에 처리한다.
+   - 구매·불러오기처럼 드문 이벤트는 기존처럼 writeSave()를 바로 호출한다. */
+const SAVE_FLUSH_INTERVAL_MS = 500;
+let saveDirty = false;
+let achievementCheckPending = false;
+function markSaveDirty(){ saveDirty = true; }
+function requestAchievementCheck(){ achievementCheckPending = true; }
+function flushPendingSaveWork(){
+  if(achievementCheckPending){
+    achievementCheckPending = false;
+    checkAchievements(); // 새로 달성한 업적이 있으면 내부에서 writeSave()까지 처리
+  }
+  if(saveDirty) writeSave();
+}
+
 function writeSave(){
+  saveDirty = false;
   // [버그 수정] 저장소 접근이 막힌 환경(샌드박스 iframe, 일부 사생활 보호 모드, 용량 초과)에서는
   // setItem이 예외를 던진다. 처치 처리(killMonster) 중간에 예외가 나면 게임 루프 전체가 멈추므로,
   // 저장 실패는 조용히 무시하고 게임은 계속 진행되도록 한다 (진행 상황은 메모리상 save에 유지됨).
@@ -3176,7 +3196,7 @@ function killMonster(m){
   // 골드 자석: 처치 골드 % 보너스
   const goldGain = Math.round(m.goldValue * (1 + game.runBuffs.goldBonus));
   save.gold += goldGain;
-  writeSave();
+  markSaveDirty(); // 즉시 저장하지 않고 묶어서 처리 (flushPendingSaveWork 참고)
   refreshGoldUI();
 
   if(game.runBuffs.hpOnKill > 0){
@@ -3194,7 +3214,7 @@ function killMonster(m){
     game.monstersKilledThisStage++;
   }
   updateMonsterInfo();
-  checkAchievements();
+  requestAchievementCheck(); // 업적 확인도 묶어서 처리 (처치마다 전체 업적을 검사하지 않음)
 
   // 같은 프레임에 여러 마리가 동시에 죽으면(광역 피해 등) onStageClear가 중복 호출될 수 있으므로,
   // 이미 클리어 처리되어 일시정지된 상태라면 다시 호출하지 않는다.
@@ -3838,6 +3858,7 @@ function updateAutoGold(dt){
     const gain = Math.floor(game.autoGoldAccum);
     game.autoGoldAccum -= gain;
     save.gold += gain;
+    markSaveDirty(); // 기존에는 자동 골드가 다음 처치 때까지 저장되지 않았다
     refreshGoldUI();
   }
 }
@@ -4003,7 +4024,9 @@ function checkGameOver(){
     game.userPaused = false;
     pauseOverlay.style.display = "none";
     pauseBtn.textContent = "⏸ 일시정지";
+    flushPendingSaveWork(); // 미뤄둔 업적 확인·저장을 즉시 처리
     writeSave();
+    clearRunSnapshot(); // 사망한 런은 이어하기 대상에서 제거 (새로고침으로 사망을 되돌릴 수 없도록)
     showGameOver();
   }
 }
@@ -4013,6 +4036,7 @@ function checkGameOver(){
 ========================================================= */
 function onStageClear(){
   game.paused = true;
+  game.stageCleared = true; // 이어하기: 강화 선택 전에 나가도 클리어 상태로 복원되도록 표시
   if(game.stage > save.bestStage){
     const prevBest = save.bestStage;
     save.bestStage = game.stage;
@@ -4031,6 +4055,8 @@ function onStageClear(){
     }
   }
   showStageBanner("STAGE " + game.stage + " CLEAR!");
+  flushPendingSaveWork();
+  saveRunSnapshot();
   setTimeout(()=>{ showBuffChoices(); }, 600);
 }
 
@@ -4041,16 +4067,25 @@ function showStageBanner(text){
   setTimeout(()=>{ stageBannerEl.style.opacity = "0"; }, 1000);
 }
 
-function showBuffChoices(){
+// 강화 카드 id → 카드 정의 (이어하기 시 저장해 둔 카드 복원용)
+function findBuffById(id){
+  return buffPool.concat(synergyBuffPool, riskyBuffPool, [omniBuff]).find(b => b.id === id) || null;
+}
+
+function showBuffChoices(restoredIds){
   // 보스 처치 직후라면(bossRewardPending) 강화 카드를 한 장 더 보여주는 것으로 특별 보상을 준다.
   const cardCount = game.bossRewardPending ? 4 : 3;
-  const choices = rollBuffChoices(cardCount);
+  // 이어하기로 복원된 경우에는 나가기 전에 뽑혀 있던 카드를 그대로 보여준다 (새로고침으로 카드를 다시 뽑는 악용 방지)
+  const restored = Array.isArray(restoredIds) ? restoredIds.map(findBuffById).filter(Boolean) : [];
+  const choices = restored.length > 0 ? restored : rollBuffChoices(cardCount);
   buffCardsEl.innerHTML = "";
 
   if(game.bossRewardPending){
     showStageBanner("보스 처치 보상: 강화 카드 1장 추가!");
     game.bossRewardPending = false;
   }
+  game.pendingBuffChoiceIds = choices.map(b => b.id);
+  saveRunSnapshot();
 
   choices.forEach(buff=>{
     const isRisky = riskyBuffPool.some(b => b.id === buff.id);
@@ -4079,7 +4114,12 @@ function showBuffChoices(){
 }
 
 function nextStage(){
-  game.stage++;
+  startStage(game.stage + 1);
+}
+
+// 지정한 스테이지를 처음 상태로 시작한다 (다음 스테이지 진행, 이어하기 복원 공용).
+function startStage(stage){
+  game.stage = stage;
   // 쌍둥이(twin) 보스는 2체가 동시에 등장하므로, 그 스테이지는 monstersToKill도 2로 잡아야
   // "둘 다 죽여야 스테이지 클리어"가 정확히 성립한다. (그 외 보스 타입은 기존처럼 1체뿐이라 1)
   if(isBossStage(game.stage)){
@@ -4095,8 +4135,11 @@ function nextStage(){
   game.spawnTimer = 0;
   game.paused = false;
   game.eventWaveTriggered = false;
+  game.stageCleared = false;
+  game.pendingBuffChoiceIds = null;
   updateStageInfo();
   updateMonsterInfo();
+  saveRunSnapshot(); // 이어하기 기준점: 새 스테이지 시작 상태
 }
 
 /* =========================================================
@@ -4138,6 +4181,33 @@ function showGameOver(){
   gameOverOverlay.style.display = "flex";
 }
 
+// 런 한정 버프의 기본값 (resetRun과 이어하기 복원이 공용으로 사용)
+function defaultRunBuffs(){
+  return {
+    atkMult: 1.0,
+    speedMult: 1.0,
+    critChance: 0.05,
+    hpOnKill: 0,
+    critExplode: false,
+    berserk: false,
+    speedToAtk: false,
+    goldBonus: 0,
+    lifestealDouble: false,
+
+    // 하이리스크 하이리턴 버프 7종 (요구사항 1) — 매 런 시작 시 기본값으로 초기화
+    saberLengthMult: 1.0,
+    extraMoveSpeedMult: 1.0,
+    critDmgMult: 2.0,
+    extraGoldMult: 1.0,
+    extraDamageTakenMult: 1.0,
+    monsterSpeedMult: 1.0,
+    autoCooldownRecoveryMult: 1.0,
+    timeBombOnKill: false,
+    hpDrainPerSec: 0,
+    extraCritChance: 0
+  };
+}
+
 function resetRun(){
   game.stage = 1;
   game.monstersToKill = monstersToKillForStage(1);
@@ -4161,29 +4231,7 @@ function resetRun(){
   game.player.laserTickCooldown = 0;
   game.player.saberTrail = [];
   game.player.auraPulseTimer = 0;
-  game.runBuffs = {
-    atkMult: 1.0,
-    speedMult: 1.0,
-    critChance: 0.05,
-    hpOnKill: 0,
-    critExplode: false,
-    berserk: false,
-    speedToAtk: false,
-    goldBonus: 0,
-    lifestealDouble: false,
-
-    // 하이리스크 하이리턴 버프 7종 (요구사항 1) — 매 런 시작 시 기본값으로 초기화
-    saberLengthMult: 1.0,
-    extraMoveSpeedMult: 1.0,
-    critDmgMult: 2.0,
-    extraGoldMult: 1.0,
-    extraDamageTakenMult: 1.0,
-    monsterSpeedMult: 1.0,
-    autoCooldownRecoveryMult: 1.0,
-    timeBombOnKill: false,
-    hpDrainPerSec: 0,
-    extraCritChance: 0
-  };
+  game.runBuffs = defaultRunBuffs();
 
   // 보유한 유물의 영구 패시브 효과를 이번 런의 runBuffs에 적용 (risky/synergy 버프보다 먼저
   // 적용되어, 스테이지를 진행하며 뽑는 카드 효과가 그 위에 자연스럽게 더 쌓이는 구조)
@@ -4213,8 +4261,104 @@ function resetRun(){
   pauseBtn.textContent = "⏸ 일시정지";
 
   gameOverOverlay.style.display = "none";
+  game.stageCleared = false;
+  game.pendingBuffChoiceIds = null;
   updateStageInfo();
   updateMonsterInfo();
+  saveRunSnapshot(); // 새 런 시작 상태를 이어하기 기준점으로 저장
+}
+
+/* =========================================================
+   11-1. 진행 중인 런 저장 / 이어하기
+   - 새로고침하거나 창을 닫아도 진행 중이던 판(스테이지, 획득 강화, 체력, 런 통계)을 이어서 할 수 있게 한다.
+   - 스테이지 도중 상태(몬스터 위치·처치 수)는 저장하지 않고 "그 스테이지의 시작 지점"으로 복원한다.
+     체력은 나가던 시점의 값을 그대로 쓰므로, 보스전 도중 새로고침해도 이득이 없다
+     (체력은 그대로이고 보스 체력과 처치 수만 처음부터 다시 시작).
+   - 강화 선택 화면에서 나갔다면 이미 뽑혀 있던 카드를 그대로 다시 보여준다 (카드 다시 뽑기 악용 방지).
+   - 게임오버 시 저장된 런을 지워, 새로고침으로 사망을 되돌릴 수 없게 한다.
+========================================================= */
+const RUN_SAVE_KEY = "lightsaber_roguelike_run_v1";
+
+function saveRunSnapshot(){
+  if(game.gameOver){ clearRunSnapshot(); return; }
+  const p = game.player;
+  const snapshot = {
+    stage: game.stage,
+    hp: p.hp,
+    maxHp: p.maxHp,
+    runBuffs: game.runBuffs,
+    acquiredSynergyIds: Array.from(game.acquiredSynergyIds),
+    acquiredOmniThisRun: game.acquiredOmniThisRun,
+    runStats: game.runStats,
+    bossRewardPending: game.bossRewardPending,
+    stageCleared: game.stageCleared === true,
+    pendingBuffChoiceIds: game.pendingBuffChoiceIds || null
+  };
+  try{
+    localStorage.setItem(RUN_SAVE_KEY, JSON.stringify(snapshot));
+  }catch(e){ /* 저장 불가 환경: 이어하기 없이 진행 */ }
+}
+
+function clearRunSnapshot(){
+  try{ localStorage.removeItem(RUN_SAVE_KEY); }catch(e){ /* 무시 */ }
+}
+
+function loadRunSnapshot(){
+  try{
+    const raw = localStorage.getItem(RUN_SAVE_KEY);
+    return raw ? JSON.parse(raw) : null;
+  }catch(e){
+    return null;
+  }
+}
+
+// defaults와 같은 키이면서 같은 타입(유한한 숫자 / 불리언)인 값만 덮어쓴다. 모르는 키는 버린다.
+function mergeTypedFields(defaults, raw){
+  const out = Object.assign({}, defaults);
+  if(!raw || typeof raw !== "object") return out;
+  Object.keys(defaults).forEach(key => {
+    const v = raw[key];
+    if(typeof defaults[key] === "number" && typeof v === "number" && Number.isFinite(v)) out[key] = v;
+    if(typeof defaults[key] === "boolean" && typeof v === "boolean") out[key] = v;
+  });
+  return out;
+}
+
+// 저장된 런이 있으면 복원하고 true를 돌려준다. 없거나 손상되었으면 false.
+function restoreRun(){
+  const snap = loadRunSnapshot();
+  if(!snap || typeof snap !== "object") return false;
+  const stage = sanitizeInt(snap.stage, 1, SAVE_NUMBER_MAX, 0);
+  const hpValid = typeof snap.hp === "number" && Number.isFinite(snap.hp) && snap.hp > 0;
+  if(stage < 1 || !hpValid) return false;
+
+  resetRun(); // 모든 런 상태를 깨끗하게 초기화한 뒤, 저장된 값을 검증하며 덮어쓴다
+
+  game.runBuffs = mergeTypedFields(defaultRunBuffs(), snap.runBuffs);
+  const onceOnlyBuffIds = synergyBuffPool.concat(riskyBuffPool).map(b => b.id);
+  game.acquiredSynergyIds = new Set(sanitizeIdList(snap.acquiredSynergyIds, onceOnlyBuffIds));
+  game.acquiredOmniThisRun = snap.acquiredOmniThisRun === true;
+  game.runStats = mergeTypedFields(game.runStats, snap.runStats);
+  game.bossRewardPending = snap.bossRewardPending === true;
+
+  // 런 중 최대 체력은 영구 최대 체력보다 커질 수 없다 (유리 대포처럼 줄어들기만 함).
+  // 저장값을 조작해 체력을 부풀리는 것을 막기 위해 상한을 둔다.
+  const p = game.player;
+  const savedMaxHp = (typeof snap.maxHp === "number" && Number.isFinite(snap.maxHp) && snap.maxHp >= 1) ? snap.maxHp : p.maxHp;
+  p.maxHp = Math.min(getEffectiveMaxHp(), savedMaxHp);
+  p.hp = Math.min(p.maxHp, snap.hp);
+
+  startStage(stage);
+  if(snap.stageCleared === true){
+    // 스테이지 클리어 후 강화 선택 도중 나갔던 경우: 같은 카드로 강화 선택 화면을 다시 띄운다
+    game.paused = true;
+    game.stageCleared = true;
+    showBuffChoices(snap.pendingBuffChoiceIds);
+  } else {
+    setUserPaused(true); // 복원 직후 바로 공격받지 않도록 일시정지 상태로 시작
+    showStageBanner("STAGE " + stage + " 이어하기");
+  }
+  return true;
 }
 
 restartBtn.addEventListener("click", resetRun);
@@ -5222,12 +5366,23 @@ function loop(timestamp){
 /* =========================================================
    16. 초기화
 ========================================================= */
-// game 객체 리터럴은 모듈 평가 시점의 기본값(PLAYER_BASE_MAXHP)으로 maxHp/hp를 채워두는데,
-// 이 시점은 save 데이터 로드 이후이므로 영구 "최대 체력" 레벨을 아직 반영하지 못한 상태다.
-// resetRun() 전체를 호출하면 스테이지가 1로 강제되어 페이지를 새로고침할 때마다 진행이 끊기므로,
-// 체력만 영구 레벨 기준으로 맞춰준다 (게임 중간에 새로고침해도 합당한 최대체력으로 시작하도록).
-game.player.maxHp = getEffectiveMaxHp();
-game.player.hp = game.player.maxHp;
+// 저장된 런이 있으면 이어서 시작하고, 없으면 resetRun()으로 새 런을 시작한다.
+// [버그 수정] 기존에는 페이지를 열 때 resetRun()을 거치지 않고 체력만 맞췄기 때문에, 보유한 유물의
+// 영구 효과(applyOwnedRelics)가 새로고침 직후 첫 런에는 적용되지 않았다. 이제 항상 resetRun()을 거친다.
+if(!restoreRun()){
+  resetRun();
+}
+
+// 묶어둔 저장 작업(처치 골드·업적)과 런 상태를 주기적으로 저장하고, 페이지를 떠날 때도 한 번 더 저장한다.
+function persistAll(){
+  flushPendingSaveWork();
+  saveRunSnapshot();
+}
+setInterval(persistAll, SAVE_FLUSH_INTERVAL_MS);
+window.addEventListener("pagehide", persistAll);
+document.addEventListener("visibilitychange", ()=>{
+  if(document.visibilityState === "hidden") persistAll();
+});
 
 updateStageInfo();
 updateMonsterInfo();
